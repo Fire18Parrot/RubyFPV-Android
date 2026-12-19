@@ -712,7 +712,7 @@ bool radio_utils_set_interface_frequency(Model* pModel, int iRadioIndex, int iAs
 
          if ( bTryHT40 )
          {
-            #if defined(HW_PLATFORM_RASPBERRY)
+            #if defined(HW_PLATFORM_RASPBERRY) || defined(HW_PLATFORM_ANDROID)
             if ( pRadioInfo->iRadioType == RADIO_TYPE_ATHEROS )
             {
                sprintf(cmd, "iw dev %s set freq %u HT40+", pRadioInfo->szName, uFreqWifi);
@@ -729,7 +729,7 @@ bool radio_utils_set_interface_frequency(Model* pModel, int iRadioIndex, int iAs
          }
          else if ( pRadioInfo->isHighCapacityInterface )
          {
-            #if defined(HW_PLATFORM_RASPBERRY)
+            #if defined(HW_PLATFORM_RASPBERRY) || defined(HW_PLATFORM_ANDROID)
             sprintf(cmd, "iw dev %s set freq %u", pRadioInfo->szName, uFreqWifi);
             #else
             sprintf(cmd, "iwconfig %s freq %u000", pRadioInfo->szName, uFrequencyKhz);            
@@ -753,7 +753,7 @@ bool radio_utils_set_interface_frequency(Model* pModel, int iRadioIndex, int iAs
             log_softerror_and_alarm("Failed to switch radio interface %d (%s, %s) to frequency %s in HT40 mode, returned error: [%s]. Retry operation.", i+1, pRadioInfo->szName, str_get_radio_driver_description(pRadioInfo->iRadioDriver), str_format_frequency(uFrequencyKhz), szOutput);
             hardware_sleep_ms(delayMs);
             szOutput[0] = 0;
-            #if defined(HW_PLATFORM_RASPBERRY)
+            #if defined(HW_PLATFORM_RASPBERRY) || defined(HW_PLATFORM_ANDROID)
             sprintf(cmd, "iw dev %s set freq %u", pRadioInfo->szName, uFreqWifi);
             #else
             sprintf(cmd, "iwconfig %s freq %u000", pRadioInfo->szName, uFrequencyKhz);

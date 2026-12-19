@@ -60,8 +60,9 @@ android {
 
     packaging {
         jniLibs {
-            // Component libraries are dlopen'ed by name at runtime.
-            useLegacyPackaging false
+            // Extract the libraries at install: each start of a Ruby component
+            // loads a private copy of its library file (see compat_components.cpp).
+            useLegacyPackaging true
         }
     }
 

@@ -2,14 +2,18 @@
 //
 // Each Ruby executable (ruby_central, ruby_rt_station, ...) is built as its own
 // shared library whose main() is renamed to ruby_component_main(). Starting a
-// component dlopen()s its library and runs ruby_component_main on a new thread;
-// when it returns, every thread the component created is joined (best effort)
-// and the library is dlclose()d, so the next start gets freshly initialised
-// globals - exactly what a new process would have had on Linux.
+// component loads a private copy of its library and runs ruby_component_main
+// on a new thread, so every run starts with freshly initialised globals -
+// exactly what a new process had on Linux.
 //
-// Per-component state is carried in a thread-local pointer that is inherited
-// by every thread the component creates (ruby_compat_pthread_create), so
-// signal() registrations and exit() calls are attributed to the right one.
+// Every start is a separate Run. A Run owns its library copy, its quit
+// handler and the count of threads it created. Threads carry their Run in a
+// thread-local pointer that ruby_compat_pthread_create passes on, so signal()
+// registrations and exit() calls are attributed to the right run. When the
+// component's main returns it gets a short grace period for its threads;
+// after that the component counts as stopped (on Linux exit() would have
+// killed them) and a new start can proceed with a new copy. The old copy is
+// unloaded when its last thread ends, never while code from it may run.
 
 #define RUBY_COMPAT_IMPL
 #include "android_compat.h"
@@ -18,7 +22,10 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -39,20 +46,30 @@ namespace {
 
 typedef int (*component_main_t)(int, char**);
 
+const int kThreadGraceMs = 2000;      // after main returns, before "stopped"
+const int kWaitForStoppingMs = 8000;  // a start waits this long for a stopping run
+
+struct Component;
+
+struct Run
+{
+   Component* pComponent = nullptr;
+   int iRunId = 0;
+   void* pLibHandle = nullptr;
+   int iLiveThreads = 0;              // main + created threads; guarded by g_Mutex
+   bool bMainDone = false;
+   bool bStopRequested = false;
+   bool bDetached = false;            // no longer the component's current run
+   ruby_compat_sighandler_t pQuitHandler = nullptr;
+   int iExitCode = 0;
+};
+
 struct Component
 {
    std::string sName;
    std::string sLibrary;
    int iPseudoPid = 0;
-
-   // Runtime state, guarded by g_Mutex unless atomic.
-   bool bRunning = false;
-   bool bStopRequested = false;
-   void* pLibHandle = nullptr;
-   pthread_t mainThread;
-   std::atomic<int> iLiveThreads{0};
-   ruby_compat_sighandler_t pQuitHandler = nullptr;
-   int iExitCode = 0;
+   Run* pCurrent = nullptr;           // the running instance, if any
    int iRunCount = 0;
 };
 
@@ -60,8 +77,9 @@ std::mutex g_Mutex;
 std::condition_variable g_Cond;
 std::map<std::string, std::unique_ptr<Component>> g_Components;
 int g_iNextPseudoPid = 20000;
+int g_iNextRunId = 1;
 
-thread_local Component* tl_pComponent = nullptr;
+thread_local Run* tl_pRun = nullptr;
 
 Component* find_by_name_locked(const char* szName)
 {
@@ -74,34 +92,158 @@ Component* find_by_name_locked(const char* szName)
    return (it == g_Components.end()) ? nullptr : it->second.get();
 }
 
+bool is_running_locked(Component* pComponent)
+{
+   return (NULL != pComponent) && (NULL != pComponent->pCurrent);
+}
+
+// Called with g_Mutex held whenever a thread of `pRun` ends.
+void run_thread_ended_locked(Run* pRun)
+{
+   pRun->iLiveThreads--;
+   if ( pRun->iLiveThreads <= 0 && pRun->bMainDone )
+   {
+      // Nothing of this run executes component code any more.
+      if ( NULL != pRun->pLibHandle )
+         dlclose(pRun->pLibHandle);
+      if ( pRun->bDetached )
+         LOGI("Late threads of %s run %d finished; its library copy is unloaded.", pRun->pComponent->sName.c_str(), pRun->iRunId);
+      delete pRun;
+   }
+   g_Cond.notify_all();
+}
+
+// ------------------------------------------------------------ library copies
+
+std::string g_sLibDir;       // where the APK's native libraries are extracted
+std::string g_sCopyDir;      // per-run copies (cleared at app start)
+bool g_bLibDirResolved = false;
+
+void resolve_lib_dirs_locked()
+{
+   if ( g_bLibDirResolved )
+      return;
+   g_bLibDirResolved = true;
+   Dl_info info;
+   if ( dladdr((void*)&resolve_lib_dirs_locked, &info) && (NULL != info.dli_fname) )
+   {
+      std::string sSelf = info.dli_fname;
+      size_t pos = sSelf.rfind('/');
+      if ( pos != std::string::npos && pos > 0 )
+      {
+         std::string sDir = sSelf.substr(0, pos);
+         // Libraries inside the APK ("base.apk!/lib/...") cannot be copied.
+         if ( sDir.find(".apk!") == std::string::npos && access(sDir.c_str(), R_OK) == 0 )
+            g_sLibDir = sDir;
+      }
+   }
+   char szCwd[PATH_MAX];
+   if ( NULL != getcwd(szCwd, sizeof(szCwd)) )
+   {
+      g_sCopyDir = std::string(szCwd) + "/systmp/libs";
+      mkdir(g_sCopyDir.c_str(), 0700);
+   }
+   if ( g_sLibDir.empty() || g_sCopyDir.empty() )
+      LOGW("Native libraries are not extracted; component restarts reuse loaded libraries.");
+   else
+      LOGI("Component libraries: %s, run copies in %s", g_sLibDir.c_str(), g_sCopyDir.c_str());
+}
+
+bool copy_file(const std::string& sFrom, const std::string& sTo)
+{
+   int fdIn = open(sFrom.c_str(), O_RDONLY | O_CLOEXEC);
+   if ( fdIn < 0 )
+      return false;
+   int fdOut = open(sTo.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0700);
+   if ( fdOut < 0 )
+   {
+      close(fdIn);
+      return false;
+   }
+   bool bOk = true;
+   char buffer[64 * 1024];
+   for( ;; )
+   {
+      ssize_t n = read(fdIn, buffer, sizeof(buffer));
+      if ( n == 0 )
+         break;
+      if ( n < 0 )
+      {
+         if ( errno == EINTR )
+            continue;
+         bOk = false;
+         break;
+      }
+      for( ssize_t off = 0; off < n; )
+      {
+         ssize_t w = write(fdOut, buffer + off, n - off);
+         if ( w < 0 && errno == EINTR )
+            continue;
+         if ( w <= 0 )
+         {
+            bOk = false;
+            break;
+         }
+         off += w;
+      }
+      if ( !bOk )
+         break;
+   }
+   close(fdIn);
+   if ( close(fdOut) != 0 )
+      bOk = false;
+   if ( bOk )
+      chmod(sTo.c_str(), 0500);  // loaded code must not be writable
+   else
+      unlink(sTo.c_str());
+   return bOk;
+}
+
+// Loads a private instance of the component library for one run. A library
+// opened by full path from a different file is always a new instance, even
+// while an older instance of the same library is still mapped.
+void* load_private_copy_locked(Component* pComponent, int iRunId)
+{
+   resolve_lib_dirs_locked();
+   if ( g_sLibDir.empty() || g_sCopyDir.empty() )
+      return dlopen(pComponent->sLibrary.c_str(), RTLD_NOW | RTLD_LOCAL);
+
+   std::string sSource = g_sLibDir + "/" + pComponent->sLibrary;
+   std::string sCopy = g_sCopyDir + "/" + pComponent->sName + ".run" + std::to_string(iRunId) + ".so";
+   if ( !copy_file(sSource, sCopy) )
+   {
+      LOGW("Could not copy %s to %s (%s); loading it directly.", sSource.c_str(), sCopy.c_str(), strerror(errno));
+      return dlopen(pComponent->sLibrary.c_str(), RTLD_NOW | RTLD_LOCAL);
+   }
+   void* pHandle = dlopen(sCopy.c_str(), RTLD_NOW | RTLD_LOCAL);
+   if ( NULL == pHandle )
+      LOGW("Failed to load %s: %s", sCopy.c_str(), dlerror());
+   unlink(sCopy.c_str());  // the mapping stays valid
+   return pHandle;
+}
+
+// ------------------------------------------------------------------ threads
+
 struct ThreadStart
 {
-   Component* pComponent;
+   Run* pRun;
    void* (*pFunc)(void*);
    void* pArg;
 };
 
-void thread_finished(Component* pComponent)
-{
-   if ( NULL == pComponent )
-      return;
-   pComponent->iLiveThreads.fetch_sub(1);
-   std::lock_guard<std::mutex> lock(g_Mutex);
-   g_Cond.notify_all();
-}
-
 void cleanup_thread(void* pArg)
 {
-   thread_finished((Component*)pArg);
+   std::lock_guard<std::mutex> lock(g_Mutex);
+   run_thread_ended_locked((Run*)pArg);
 }
 
 void* thread_trampoline(void* pArg)
 {
    ThreadStart start = *(ThreadStart*)pArg;
    delete (ThreadStart*)pArg;
-   tl_pComponent = start.pComponent;
+   tl_pRun = start.pRun;
    void* pResult = nullptr;
-   pthread_cleanup_push(cleanup_thread, start.pComponent);
+   pthread_cleanup_push(cleanup_thread, start.pRun);
    pResult = start.pFunc(start.pArg);
    pthread_cleanup_pop(1);
    return pResult;
@@ -140,41 +282,42 @@ std::vector<std::string> split_args(const char* szParams)
 
 struct MainStart
 {
-   Component* pComponent;
+   Run* pRun;
    component_main_t pMain;
    std::vector<std::string> args;
 };
 
 void component_main_finished(void* pArg)
 {
-   Component* pComponent = (Component*)pArg;
-   // Wait for the component's own worker threads, then unload its library.
-   pComponent->iLiveThreads.fetch_sub(1);
+   Run* pRun = (Run*)pArg;
+   Component* pComponent = pRun->pComponent;
    std::unique_lock<std::mutex> lock(g_Mutex);
-   bool bAllDone = g_Cond.wait_for(lock, std::chrono::seconds(5), [pComponent] { return pComponent->iLiveThreads.load() <= 0; });
-   if ( bAllDone )
-   {
-      if ( NULL != pComponent->pLibHandle )
-         dlclose(pComponent->pLibHandle);
-   }
-   else
-   {
-      // Unloading code that still runs would crash the app. Keep the library
-      // mapped; its next run starts with stale globals, which is logged.
-      LOGW("Component %s ended with %d threads still running; library kept loaded.", pComponent->sName.c_str(), pComponent->iLiveThreads.load());
-   }
-   pComponent->pLibHandle = nullptr;
-   pComponent->bRunning = false;
-   pComponent->pQuitHandler = nullptr;
-   LOGI("Component %s finished (exit code %d).", pComponent->sName.c_str(), pComponent->iExitCode);
-   g_Cond.notify_all();
+   pRun->bMainDone = true;
+   pRun->pQuitHandler = nullptr;  // never call into a finished run
+   int iRunId = pRun->iRunId;
+   int iExitCode = pRun->iExitCode;
+
+   // Give the run's own threads a moment to notice the quit flag. This thread
+   // still counts as live, so the run cannot be freed while we wait.
+   bool bAllDone = g_Cond.wait_for(lock, std::chrono::milliseconds(kThreadGraceMs),
+      [pRun] { return pRun->iLiveThreads <= 1; });
+   if ( !bAllDone )
+      LOGW("Component %s run %d ended with %d thread(s) still running; they keep its library copy loaded.",
+         pComponent->sName.c_str(), iRunId, pRun->iLiveThreads - 1);
+   if ( pComponent->pCurrent == pRun )
+      pComponent->pCurrent = nullptr;
+   if ( !bAllDone )
+      pRun->bDetached = true;  // logged when its last thread ends
+   LOGI("Component %s run %d finished (exit code %d).", pComponent->sName.c_str(), iRunId, iExitCode);
+   run_thread_ended_locked(pRun);  // may free pRun
 }
 
 void* component_main_thread(void* pArg)
 {
    std::unique_ptr<MainStart> start((MainStart*)pArg);
-   Component* pComponent = start->pComponent;
-   tl_pComponent = pComponent;
+   Run* pRun = start->pRun;
+   tl_pRun = pRun;
+   Component* pComponent = pRun->pComponent;
 
    std::vector<char*> argv;
    argv.push_back(const_cast<char*>(pComponent->sName.c_str()));
@@ -183,13 +326,26 @@ void* component_main_thread(void* pArg)
    argv.push_back(nullptr);
 
    pthread_setname_np(pthread_self(), pComponent->sName.substr(0, 15).c_str());
-   LOGI("Component %s starting (run %d).", pComponent->sName.c_str(), pComponent->iRunCount);
+   LOGI("Component %s starting (run %d).", pComponent->sName.c_str(), pRun->iRunId);
 
-   pthread_cleanup_push(component_main_finished, pComponent);
-   pComponent->iExitCode = start->pMain((int)argv.size() - 1, argv.data());
-   start.reset();
+   pthread_cleanup_push(component_main_finished, pRun);
+   pRun->iExitCode = start->pMain((int)argv.size() - 1, argv.data());
    pthread_cleanup_pop(1);
    return nullptr;
+}
+
+// Asks a run to quit, like `kill <pid>` did: calls its own SIGTERM handler.
+// Called with g_Mutex held, so the run's library cannot be unloaded meanwhile
+// (the handlers only set flags and log).
+void request_stop_locked(Run* pRun)
+{
+   pRun->bStopRequested = true;
+   ruby_compat_sighandler_t pHandler = pRun->pQuitHandler;
+   if ( NULL != pHandler && SIG_IGN != pHandler && SIG_DFL != pHandler )
+      pHandler(SIGTERM);
+   else
+      LOGW("Component %s run %d has no quit handler yet; it will stop when it registers one.",
+         pRun->pComponent->sName.c_str(), pRun->iRunId);
 }
 
 }  // namespace
@@ -214,7 +370,7 @@ int ruby_android_component_is_running(const char* szName)
 {
    std::lock_guard<std::mutex> lock(g_Mutex);
    Component* pComponent = find_by_name_locked(szName);
-   return (NULL != pComponent && pComponent->bRunning) ? pComponent->iPseudoPid : 0;
+   return is_running_locked(pComponent) ? pComponent->iPseudoPid : 0;
 }
 
 const char* ruby_android_component_name_for_pid(int iPid)
@@ -238,17 +394,38 @@ int ruby_android_component_start(const char* szName, const char* szParams, int i
       LOGW("Not starting %s: no such component in the Android build.", szName);
       return 0;
    }
-   if ( pComponent->bRunning )
+   if ( is_running_locked(pComponent) )
    {
-      // One instance per component: its globals live in a single library copy.
-      LOGW("Component %s is already running; ignoring start request [%s].", pComponent->sName.c_str(), (NULL != szParams) ? szParams : "");
-      return pComponent->iPseudoPid;
+      Run* pOld = pComponent->pCurrent;
+      if ( !pOld->bStopRequested )
+      {
+         // One instance per component, as Ruby's own "already running" checks expect.
+         LOGW("Component %s is already running; ignoring start request [%s].", pComponent->sName.c_str(), (NULL != szParams) ? szParams : "");
+         return pComponent->iPseudoPid;
+      }
+      // A restart (search, pairing changes): let the stopping run finish first,
+      // otherwise the new parameters would be dropped.
+      LOGI("Component %s is still stopping; waiting before starting it again.", pComponent->sName.c_str());
+      bool bStopped = g_Cond.wait_for(lock, std::chrono::milliseconds(kWaitForStoppingMs),
+         [pComponent] { return !is_running_locked(pComponent); });
+      if ( !bStopped )
+      {
+         LOGW("Component %s run %d did not stop in %d ms; starting a new instance beside it.",
+            pComponent->sName.c_str(), pComponent->pCurrent->iRunId, kWaitForStoppingMs);
+         pComponent->pCurrent->bDetached = true;
+         pComponent->pCurrent = nullptr;
+      }
    }
 
-   void* pHandle = dlopen(pComponent->sLibrary.c_str(), RTLD_NOW | RTLD_LOCAL);
+   Run* pRun = new Run();
+   pRun->pComponent = pComponent;
+   pRun->iRunId = g_iNextRunId++;
+
+   void* pHandle = load_private_copy_locked(pComponent, pRun->iRunId);
    if ( NULL == pHandle )
    {
       LOGW("Failed to load %s: %s", pComponent->sLibrary.c_str(), dlerror());
+      delete pRun;
       return 0;
    }
    component_main_t pMain = (component_main_t)dlsym(pHandle, "ruby_component_main");
@@ -256,61 +433,52 @@ int ruby_android_component_start(const char* szName, const char* szParams, int i
    {
       LOGW("%s has no ruby_component_main.", pComponent->sLibrary.c_str());
       dlclose(pHandle);
+      delete pRun;
       return 0;
    }
 
-   MainStart* pStart = new MainStart{pComponent, pMain, split_args(szParams)};
-   pComponent->pLibHandle = pHandle;
-   pComponent->bRunning = true;
-   pComponent->bStopRequested = false;
-   pComponent->pQuitHandler = nullptr;
-   pComponent->iLiveThreads = 1;
+   pRun->pLibHandle = pHandle;
+   pRun->iLiveThreads = 1;
+   pComponent->pCurrent = pRun;
    pComponent->iRunCount++;
+   MainStart* pStart = new MainStart{pRun, pMain, split_args(szParams)};
 
    pthread_attr_t attr;
    pthread_attr_init(&attr);
    pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);  // Linux default main-thread stack
    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-   int iRes = pthread_create(&pComponent->mainThread, &attr, component_main_thread, pStart);
+   pthread_t thread;
+   int iRes = pthread_create(&thread, &attr, component_main_thread, pStart);
    pthread_attr_destroy(&attr);
    if ( 0 != iRes )
    {
       LOGW("Failed to create thread for %s: %d", pComponent->sName.c_str(), iRes);
       delete pStart;
       dlclose(pHandle);
-      pComponent->pLibHandle = nullptr;
-      pComponent->bRunning = false;
+      pComponent->pCurrent = nullptr;
+      delete pRun;
       return 0;
    }
 
    if ( iWait )
-      g_Cond.wait_for(lock, std::chrono::seconds(10), [pComponent] { return !pComponent->bRunning; });
+      g_Cond.wait_for(lock, std::chrono::seconds(10), [pComponent, pRun] { return pComponent->pCurrent != pRun; });
    return pComponent->iPseudoPid;
 }
 
 int ruby_android_component_stop(const char* szName, int iTimeoutMs)
 {
-   ruby_compat_sighandler_t pHandler = nullptr;
-   Component* pComponent = nullptr;
-   {
-      std::lock_guard<std::mutex> lock(g_Mutex);
-      pComponent = find_by_name_locked(szName);
-      if ( (NULL == pComponent) || !pComponent->bRunning )
-         return 1;
-      pComponent->bStopRequested = true;
-      pHandler = pComponent->pQuitHandler;
-   }
-   LOGI("Stopping component %s...", pComponent->sName.c_str());
-   // Calling the component's own SIGTERM handler is what `kill <pid>` did on
-   // Linux: it flips that component's quit flag and its loops wind down.
-   if ( NULL != pHandler && SIG_IGN != pHandler && SIG_DFL != pHandler )
-      pHandler(SIGTERM);
-   else
-      LOGW("Component %s registered no quit handler.", pComponent->sName.c_str());
-
    std::unique_lock<std::mutex> lock(g_Mutex);
-   bool bStopped = g_Cond.wait_for(lock, std::chrono::milliseconds(iTimeoutMs > 0 ? iTimeoutMs : 1), [pComponent] { return !pComponent->bRunning; });
-   if ( !bStopped )
+   Component* pComponent = find_by_name_locked(szName);
+   if ( !is_running_locked(pComponent) )
+      return 1;
+   Run* pRun = pComponent->pCurrent;
+   if ( !pRun->bStopRequested )
+      LOGI("Stopping component %s (run %d)...", pComponent->sName.c_str(), pRun->iRunId);
+   request_stop_locked(pRun);
+
+   bool bStopped = g_Cond.wait_for(lock, std::chrono::milliseconds(iTimeoutMs > 0 ? iTimeoutMs : 1),
+      [pComponent, pRun] { return pComponent->pCurrent != pRun; });
+   if ( !bStopped && iTimeoutMs > 100 )
       LOGW("Component %s did not stop within %d ms.", pComponent->sName.c_str(), iTimeoutMs);
    return bStopped ? 1 : 0;
 }
@@ -321,7 +489,7 @@ void ruby_android_component_stop_all(int iTimeoutMs)
    {
       std::lock_guard<std::mutex> lock(g_Mutex);
       for( auto& it : g_Components )
-         if ( it.second->bRunning )
+         if ( is_running_locked(it.second.get()) )
             names.push_back(it.first);
    }
    for( auto& n : names )
@@ -330,16 +498,16 @@ void ruby_android_component_stop_all(int iTimeoutMs)
 
 int ruby_android_component_stop_requested()
 {
-   Component* pComponent = tl_pComponent;
-   if ( NULL == pComponent )
+   Run* pRun = tl_pRun;
+   if ( NULL == pRun )
       return 0;
    std::lock_guard<std::mutex> lock(g_Mutex);
-   return pComponent->bStopRequested ? 1 : 0;
+   return pRun->bStopRequested ? 1 : 0;
 }
 
 ruby_compat_sighandler_t ruby_compat_signal(int iSignal, ruby_compat_sighandler_t pHandler)
 {
-   Component* pComponent = tl_pComponent;
+   Run* pRun = tl_pRun;
    switch ( iSignal )
    {
       case SIGINT:
@@ -349,12 +517,17 @@ ruby_compat_sighandler_t ruby_compat_signal(int iSignal, ruby_compat_sighandler_
       {
          // Never install these process-wide: the components would overwrite
          // each other's handlers, and SIGQUIT belongs to the Android runtime.
-         if ( NULL == pComponent )
+         if ( NULL == pRun )
             return SIG_DFL;
          std::lock_guard<std::mutex> lock(g_Mutex);
-         ruby_compat_sighandler_t pOld = pComponent->pQuitHandler;
-         if ( pHandler != SIG_DFL && pHandler != SIG_IGN )
-            pComponent->pQuitHandler = pHandler;
+         ruby_compat_sighandler_t pOld = pRun->pQuitHandler;
+         if ( pHandler != SIG_DFL && pHandler != SIG_IGN && !pRun->bMainDone )
+         {
+            pRun->pQuitHandler = pHandler;
+            // A stop that arrived before the handler existed is delivered now.
+            if ( pRun->bStopRequested )
+               pHandler(SIGTERM);
+         }
          return (NULL != pOld) ? pOld : SIG_DFL;
       }
       case SIGPIPE:
@@ -369,16 +542,20 @@ ruby_compat_sighandler_t ruby_compat_signal(int iSignal, ruby_compat_sighandler_
 
 int ruby_compat_pthread_create(pthread_t* pThread, const pthread_attr_t* pAttr, void* (*pFunc)(void*), void* pArg)
 {
-   Component* pComponent = tl_pComponent;
-   if ( NULL == pComponent )
+   Run* pRun = tl_pRun;
+   if ( NULL == pRun )
       return pthread_create(pThread, pAttr, pFunc, pArg);
-   ThreadStart* pStart = new ThreadStart{pComponent, pFunc, pArg};
-   pComponent->iLiveThreads.fetch_add(1);
+   ThreadStart* pStart = new ThreadStart{pRun, pFunc, pArg};
+   {
+      std::lock_guard<std::mutex> lock(g_Mutex);
+      pRun->iLiveThreads++;
+   }
    int iRes = pthread_create(pThread, pAttr, thread_trampoline, pStart);
    if ( 0 != iRes )
    {
-      pComponent->iLiveThreads.fetch_sub(1);
       delete pStart;
+      std::lock_guard<std::mutex> lock(g_Mutex);
+      run_thread_ended_locked(pRun);
    }
    return iRes;
 }
@@ -386,9 +563,9 @@ int ruby_compat_pthread_create(pthread_t* pThread, const pthread_attr_t* pAttr, 
 int ruby_compat_pthread_cancel(pthread_t thread)
 {
    (void)thread;
-   Component* pComponent = tl_pComponent;
+   Run* pRun = tl_pRun;
    LOGW("pthread_cancel requested by %s: not available on Android, thread left running.",
-      (NULL != pComponent) ? pComponent->sName.c_str() : "app");
+      (NULL != pRun) ? pRun->pComponent->sName.c_str() : "app");
    return 0;
 }
 
@@ -421,14 +598,14 @@ int ruby_compat_pthread_attr_setaffinity_np(pthread_attr_t* pAttr, size_t uSize,
 
 void ruby_compat_exit(int iCode)
 {
-   Component* pComponent = tl_pComponent;
-   if ( NULL == pComponent )
+   Run* pRun = tl_pRun;
+   if ( NULL == pRun )
    {
       // Not a component thread: behave like the real exit().
       exit(iCode);
    }
-   LOGI("Component %s called exit(%d); ending its thread.", pComponent->sName.c_str(), iCode);
-   pComponent->iExitCode = iCode;
+   LOGI("Component %s called exit(%d); ending its thread.", pRun->pComponent->sName.c_str(), iCode);
+   pRun->iExitCode = iCode;
    pthread_exit(nullptr);
 }
 

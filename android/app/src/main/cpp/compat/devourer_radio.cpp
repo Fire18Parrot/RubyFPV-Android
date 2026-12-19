@@ -435,6 +435,11 @@ bool RadioDevice::send(const uint8_t* pData, size_t uLength)
    if ( !m_pRadio )
       return false;
    bool bOk = false;
+   // devourer does not promise that send_packet may run concurrently with
+   // another send (ruby_rt_station and ruby_tx_rc both transmit) or with a
+   // channel change, so every device write goes through one lock. The RX
+   // callback never takes it, so this cannot deadlock with libusb events.
+   std::lock_guard<std::mutex> lock(m_ControlMutex);
    try
    {
       bOk = m_pRadio->send_packet(pData, uLength);

@@ -589,6 +589,16 @@ void hw_stop_process(const char* szProcName)
       return;
 
    log_line("Stopping process [%s]...", szProcName);
+
+   #if defined(HW_PLATFORM_ANDROID)
+   // Components are threads here: wait until the old instance is really gone,
+   // so the next start (search mode, new pairing) is not dropped as a duplicate.
+   if ( ruby_android_component_stop(szProcName, 8000) )
+      log_line("Did stopped process %s", szProcName);
+   else
+      log_softerror_and_alarm("Process %s did not stop in time.", szProcName);
+   return;
+   #endif
    
    hw_process_get_pids(szProcName, szPIDs);
    removeTrailingNewLines(szPIDs);

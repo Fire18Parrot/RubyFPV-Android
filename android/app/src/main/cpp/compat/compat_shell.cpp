@@ -46,7 +46,7 @@ const char* kComponentNames[] = {"ruby_central", "ruby_rt_station", "ruby_rx_tel
                                  "ruby_controller", "ruby_alive", "ruby_logger", "ruby_start", "ruby_player_android", NULL};
 
 const char* kNoOpCommands[] = {
-   "ip", "iwconfig", "ifconfig", "modprobe", "rmmod", "insmod", "lsmod", "systemctl", "service",
+   "ip", "ifconfig", "modprobe", "rmmod", "insmod", "lsmod", "systemctl", "service",
    "raspi-config", "reboot", "shutdown", "poweroff", "halt", "mount", "umount", "udevadm",
    "nmcli", "wpa_supplicant", "wpa_cli", "hostapd", "dhclient", "dhcpcd", "iptables", "tc",
    "ethtool", "fbset", "tvservice", "vcgencmd", "gpio", "i2cdetect", "i2cset", "i2cget",
@@ -203,6 +203,43 @@ std::string emulate_iw(const std::vector<std::string>& t, bool* pbHandled)
    return "";
 }
 
+// iwconfig <if> freq <value>: Ruby's non-Raspberry builds tune this way. The
+// value is Hz ("5745000000"), or a number with a k/M/G suffix ("5.745G").
+// Other iwconfig settings (mode monitor, rts off, ...) need nothing here.
+std::string emulate_iwconfig(const std::vector<std::string>& t)
+{
+   if ( t.size() < 4 )
+      return "";
+   RadioDevice* pRadio = ruby_android::radio_by_name(t[1].c_str());
+   if ( NULL == pRadio )
+      return "";
+   for( size_t i=2; i+1<t.size(); i++ )
+   {
+      if ( t[i] != "freq" && t[i] != "channel" )
+         continue;
+      const std::string& v = t[i+1];
+      double dValue = strtod(v.c_str(), NULL);
+      char cSuffix = v.empty() ? 0 : v.back();
+      if ( cSuffix == 'G' || cSuffix == 'g' ) dValue *= 1e9;
+      else if ( cSuffix == 'M' || cSuffix == 'm' ) dValue *= 1e6;
+      else if ( cSuffix == 'k' || cSuffix == 'K' ) dValue *= 1e3;
+      uint32_t uFreqMhz;
+      if ( t[i] == "channel" || dValue < 1000.0 )
+      {
+         uint32_t uCh = (uint32_t)dValue;
+         uFreqMhz = (uCh <= 14) ? ((uCh == 14) ? 2484 : 2407 + 5*uCh) : 5000 + 5*uCh;
+      }
+      else if ( dValue < 100000.0 )
+         uFreqMhz = (uint32_t)dValue;              // already MHz
+      else
+         uFreqMhz = (uint32_t)(dValue / 1e6 + 0.5); // Hz
+      if ( !pRadio->setFrequency(uFreqMhz, 20, 1) )
+         return "Error for wireless request \"Set Frequency\": set failed on device; Invalid argument.\n";
+      return "";
+   }
+   return "";
+}
+
 std::string component_ps_line(const char* szName)
 {
    int iPid = ruby_android_component_is_running(szName);
@@ -316,6 +353,11 @@ bool emulate(const char* szCommand, std::string& output, std::string& pipelineRe
    bool bHandled = false;
    if ( cmd == "iw" )
       output = emulate_iw(t, &bHandled);
+   else if ( cmd == "iwconfig" )
+   {
+      output = emulate_iwconfig(t);
+      bHandled = true;
+   }
    else if ( is_one_of(cmd, kNoOpCommands) || (cmd == "killall" && t.size() > 1 && !is_one_of(base_name(t.back()), kComponentNames)) )
       bHandled = true;
    else
